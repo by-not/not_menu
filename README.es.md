@@ -1,5 +1,7 @@
 # not_menu
 
+[Guía de uso](docs/Guia.md) · [Cambios frente a la versión anterior](docs/Cambios.md)
+
 > **Idioma:** [English](README.md) | Español
 
 Librería interactiva de menús mediante **PlayerTextDraws** para **SA-MP** y **open.mp**, con navegación por teclado y ratón, paginación automática, caja de información dinámica y panel de vista previa 3D.
@@ -76,3 +78,36 @@ MENU:menuTienda(playerid, response, listitem)
 ## Licencia
 
 Distribuido bajo la [Licencia MIT](LICENSE).
+
+## Controles de PC y Android
+
+Por defecto el teclado y el cursor están habilitados. Para usar solo teclado en PC y conservar los controles táctiles de Android, configura el detector antes del include. El detector debe estar disponible en tu gamemode.
+
+```pawn
+#include <mobile>
+#define MENU_PC_SELECTABLE 0
+#define MENU_IS_ANDROID(%0) IsPlayerAndroid(%0)
+#include <not_menu>
+```
+
+Usa `1` para permitir también el ratón en PC. Los jugadores reconocidos como Android conservan la selección táctil en ambos modos. El detector se consulta al abrir cada menú. No se necesita mobile.inc en el modo predeterminado.
+
+## Configuración y compatibilidad
+
+La misma fuente admite almacenamiento estático y dinámico. Por defecto no requiere YSI. Para activar el almacenamiento por menú, configura YSI antes de tu primera inclusión de YSI y define estas opciones antes de incluir not_menu.
+
+```pawn
+#define YSI_YES_HEAP_MALLOC
+#include <a_samp>
+#include <YSI_Coding\y_malloc>
+#define MENU_DYNAMIC_MEMORY 1
+#define MENU_INITIAL_CAPACITY 8
+#define MENU_MEMORY_KIB 8192
+#define MENU_PREVIEW_CACHE 1
+#define MENU_PREVIEW_DELAY 250
+#include <not_menu>
+```
+
+MENU_MEMORY_KIB limita el total de los bloques de todos los menús, incluido el crecimiento temporal. No reserva memoria aparte de YSI. Ajusta el límite según el uso simultáneo de otras librerías. Menu_GetReservedBytes() y Menu_GetPeakBytes() exponen las reservas contabilizadas en modo dinámico. Comprueba los retornos de AddPlayerMenuItemModel y FinalizePlayerMenu. Si falla la reserva, la construcción queda marcada y FinalizePlayerMenu cierra sin mostrar una lista parcial. Llama siempre a FinalizePlayerMenu o HidePlayerMenu, incluso si interrumpes una construcción.
+
+La primera vista se muestra al abrir. La espera se mide en milisegundos desde el último cambio. Con 0, las vistas se actualizan inmediatamente. Los nombres de los botones se configuran con MENU_DEFAULT_NEXT y MENU_DEFAULT_BACK. También se pueden configurar MENU_DEFAULT_TYPE y MENU_PREVIEW_TITLE.

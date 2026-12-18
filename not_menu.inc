@@ -84,6 +84,18 @@
 // Configuracion - Sonidos
 // ----------------------------------------------------------------------------
 
+// 1 = teclado y raton en PC, 0 = solo teclado. Android conserva el cursor.
+#if !defined MENU_PC_SELECTABLE
+	#define MENU_PC_SELECTABLE 1
+#endif
+#if !MENU_PC_SELECTABLE && !defined MENU_IS_ANDROID
+	#if defined IsPlayerAndroid
+		#define MENU_IS_ANDROID(%0) IsPlayerAndroid(%0)
+	#else
+		#error Define MENU_IS_ANDROID(%0) before not_menu or include mobile.inc
+	#endif
+#endif
+
 #if !defined MENU_SOUND_UPDOWN
 	#define MENU_SOUND_UPDOWN (1054)
 #endif
@@ -111,6 +123,43 @@
 #if !defined MENU_MAX_LISTITEMS_PERPAGE
 	#define MENU_MAX_LISTITEMS_PERPAGE (10)
 #endif
+
+#if !defined MENU_DYNAMIC_MEMORY
+    #define MENU_DYNAMIC_MEMORY 0
+#endif
+#if !defined MENU_INITIAL_CAPACITY
+    #define MENU_INITIAL_CAPACITY 8
+#endif
+#if !defined MENU_MEMORY_KIB
+    #define MENU_MEMORY_KIB 8192
+#endif
+#if !defined MENU_PREVIEW_CACHE
+    #define MENU_PREVIEW_CACHE 1
+#endif
+#if !defined MENU_PREVIEW_DELAY
+    #define MENU_PREVIEW_DELAY 250
+#endif
+#if MENU_INITIAL_CAPACITY < 1 || MENU_MAX_LISTITEMS < 1 || MENU_MAX_LISTITEMS_PERPAGE < 1 || MENU_MAX_LISTITEM_SIZE < 2
+    #error Invalid not_menu capacity
+#endif
+#if MENU_DYNAMIC_MEMORY
+    #if !defined _INC_y_malloc
+        #include <YSI_Coding\y_malloc>
+    #endif
+    #if MENU_MEMORY_KIB < 1 || MENU_MEMORY_KIB > 1048576 || MENU_MAX_LISTITEM_SIZE > 16384 || MENU_MAX_LISTITEMS > 1000000
+        #error Invalid not_menu memory configuration
+    #endif
+#endif
+#if !defined MENU_DEFAULT_TYPE
+    #define MENU_DEFAULT_TYPE "Options"
+#endif
+#if !defined MENU_DEFAULT_NEXT
+    #define MENU_DEFAULT_NEXT "Next >>"
+#endif
+#if !defined MENU_DEFAULT_BACK
+    #define MENU_DEFAULT_BACK "<< Back"
+#endif
+
 
 #if !defined MENU_ITEM_PADDING
 	#define MENU_ITEM_PADDING (12.0)
@@ -191,7 +240,7 @@ static enum E_MENU_TD
 	E_MENU_TD_MDL_INFO_TEXT
 };
 
-static enum E_MENU_MODEL_DATA
+static enum _:E_MENU_MODEL_DATA
 {
 	E_MENU_MODEL_ID,
 	Float:E_MENU_MODEL_RX,
@@ -199,8 +248,10 @@ static enum E_MENU_MODEL_DATA
 	Float:E_MENU_MODEL_RZ,
 	Float:E_MENU_MODEL_ZOOM,
 	E_MENU_MODEL_COLOR1,
-	E_MENU_MODEL_COLOR2,
-	E_MENU_MODEL_INFO[MENU_MAX_LISTITEM_SIZE char]
+	E_MENU_MODEL_COLOR2
+	#if MENU_DYNAMIC_MEMORY
+        , NM_OFFSET[3], NM_LENGTH[3]
+    #endif
 };
 
 // ----------------------------------------------------------------------------
@@ -213,10 +264,161 @@ static PlayerText:g_MenuTD[MAX_PLAYERS][24 + MENU_MAX_LISTITEMS_PERPAGE];
 static g_MenuTDCount[MAX_PLAYERS];
 static g_MenuTDID[MAX_PLAYERS][E_MENU_TD];
 static g_MenuTDDynamicStart[MAX_PLAYERS];
+static g_MenuRows[MAX_PLAYERS];
+static bool:g_MenuSelectable[MAX_PLAYERS];
+static g_MenuRenderedItem[MAX_PLAYERS];
+static g_MenuRenderedTotal[MAX_PLAYERS];
+static bool:g_MenuVisible[MAX_PLAYERS][E_MENU_TD];
 
-static g_MenuListitems[MAX_PLAYERS][MENU_MAX_LISTITEMS][MENU_MAX_LISTITEM_SIZE char];
-static g_MenuListitemsInfo[MAX_PLAYERS][MENU_MAX_LISTITEMS][MENU_MAX_LISTITEM_SIZE char];
-static g_MenuListitemsModel[MAX_PLAYERS][MENU_MAX_LISTITEMS][E_MENU_MODEL_DATA];
+// Records use cell offsets. Text is packed once and only the visible rows are unpacked.
+#define NM_STR_CELLS (MENU_MAX_LISTITEM_SIZE char)
+#define NM_RECORD_SIZE (_:E_MENU_MODEL_DATA)
+#define NM_TEXT 0
+#define NM_INFO 1
+#define NM_DETAILS 2
+
+#if MENU_DYNAMIC_MEMORY
+static Alloc:nmRecords[MAX_PLAYERS], Alloc:nmText[MAX_PLAYERS];
+static nmRecordCap[MAX_PLAYERS], nmTextCap[MAX_PLAYERS], nmUsed[MAX_PLAYERS];
+static bool:nmFailed[MAX_PLAYERS];
+static nmReserved, nmPeak;
+
+stock Menu_GetReservedBytes() return nmReserved * 4;
+stock Menu_GetPeakBytes() return nmPeak * 4;
+
+// y_malloc rounds the requested cells plus header to a multiple of 16.
+// Charge the old and new allocations together during growth.
+static stock NM_Charge(size) return size ? (size / 16 + 1) * 16 : 0;
+
+static stock bool:NM_Grow(&Alloc:block, &capacity, used, needed, first, limit)
+{
+    if(needed <= capacity) return true;
+    if(needed > limit || used > capacity) return false;
+    new target = capacity ? capacity : min(first, limit);
+    // Small blocks double. At 16 KiB limit slack on large text buffers.
+    while(target < needed) target = min(target + (target >= 4096 ? target / 4 : target), limit);
+    new charge = NM_Charge(target);
+    if(charge > MENU_MEMORY_KIB * 256 - nmReserved) return false;
+    new Alloc:replacement = malloc(target);
+    if(!_:replacement) return false;
+    nmReserved += charge;
+    if(nmReserved > nmPeak) nmPeak = nmReserved;
+    if(_:block)
+    {
+        new tmp[128];
+        for(new pos; pos < used; pos += sizeof tmp)
+        {
+            new count = min(sizeof tmp, used - pos);
+            Malloc_GetA(tmp, count, block, pos);
+            Malloc_SetA(replacement, pos, tmp, count);
+        }
+        free(block);
+        nmReserved -= NM_Charge(capacity);
+    }
+    block = replacement;
+    capacity = target;
+    return true;
+}
+
+static stock NM_Release(p)
+{
+    if(_:nmRecords[p]) free(nmRecords[p]);
+    if(_:nmText[p]) free(nmText[p]);
+    nmReserved -= NM_Charge(nmRecordCap[p]) + NM_Charge(nmTextCap[p]);
+    nmRecords[p] = nmText[p] = Alloc:0;
+    nmRecordCap[p] = nmTextCap[p] = nmUsed[p] = 0;
+    nmFailed[p] = false;
+}
+
+static stock NM_Cells(const value[])
+{
+    if(!value[0]) return 0;
+    return min(strlen(value), MENU_MAX_LISTITEM_SIZE - 1) / 4 + 1;
+}
+
+static stock NM_Pack(p, const value[], count)
+{
+    new offset = nmUsed[p];
+    if(count)
+    {
+        new buf[NM_STR_CELLS];
+        strpack(buf, value, count);
+        Malloc_SetA(nmText[p], offset, buf, count);
+        nmUsed[p] += count;
+    }
+    return offset;
+}
+#else
+static nmData[MAX_PLAYERS][MENU_MAX_LISTITEMS][E_MENU_MODEL_DATA];
+static nmStrings[MAX_PLAYERS][MENU_MAX_LISTITEMS][3][NM_STR_CELLS];
+#endif
+
+static stock NM_Read(p, idx, row[E_MENU_MODEL_DATA])
+{
+    #if MENU_DYNAMIC_MEMORY
+        Malloc_GetA(row, NM_RECORD_SIZE, nmRecords[p], idx * NM_RECORD_SIZE);
+    #else
+        row = nmData[p][idx];
+    #endif
+}
+
+static stock NM_Write(p, idx, const row[E_MENU_MODEL_DATA])
+{
+    #if MENU_DYNAMIC_MEMORY
+        Malloc_SetA(nmRecords[p], idx * NM_RECORD_SIZE, row, NM_RECORD_SIZE);
+    #else
+        nmData[p][idx] = row;
+    #endif
+}
+
+static stock NM_String(p, idx, field, dest[], size = sizeof dest)
+{
+    dest[0] = EOS;
+    if(idx < 0 || idx >= MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[p]) return 0;
+    #if MENU_DYNAMIC_MEMORY
+        new row[E_MENU_MODEL_DATA], buf[NM_STR_CELLS];
+        NM_Read(p, idx, row);
+        new count = row[NM_LENGTH][field], offset = row[NM_OFFSET][field];
+        if(!count || count > sizeof buf || offset < 0 || offset > nmUsed[p] - count) return 0;
+        Malloc_GetA(buf, count, nmText[p], offset);
+        strunpack(dest, buf, size);
+    #else
+        strunpack(dest, nmStrings[p][idx][field], size);
+    #endif
+    return dest[0] != EOS;
+}
+
+#if MENU_DYNAMIC_MEMORY
+static stock bool:NM_Store(p, idx, const label[], const info[], const details[], row[E_MENU_MODEL_DATA])
+#else
+static stock bool:NM_Store(p, idx, const label[], const info[], const details[], const row[E_MENU_MODEL_DATA])
+#endif
+{
+    #if MENU_DYNAMIC_MEMORY
+        if(nmFailed[p]) return false;
+        row[NM_LENGTH][NM_TEXT] = NM_Cells(label);
+        row[NM_LENGTH][NM_INFO] = NM_Cells(info);
+        row[NM_LENGTH][NM_DETAILS] = row[E_MENU_MODEL_ID] == -1 ? 0 : NM_Cells(details);
+        new need = nmUsed[p] + row[NM_LENGTH][0] + row[NM_LENGTH][1] + row[NM_LENGTH][2];
+        if(!NM_Grow(nmRecords[p], nmRecordCap[p], idx * NM_RECORD_SIZE, (idx + 1) * NM_RECORD_SIZE,
+            min(MENU_INITIAL_CAPACITY, MENU_MAX_LISTITEMS) * NM_RECORD_SIZE, MENU_MAX_LISTITEMS * NM_RECORD_SIZE)
+            || !NM_Grow(nmText[p], nmTextCap[p], nmUsed[p], need, 128, MENU_MEMORY_KIB * 256))
+        {
+            nmFailed[p] = true;
+            printf("[not_menu] Allocation failed for player %d at item %d", p, idx);
+            return false;
+        }
+        row[NM_OFFSET][0] = NM_Pack(p, label, row[NM_LENGTH][0]);
+        row[NM_OFFSET][1] = NM_Pack(p, info, row[NM_LENGTH][1]);
+        row[NM_OFFSET][2] = NM_Pack(p, details, row[NM_LENGTH][2]);
+    #else
+        strpack(nmStrings[p][idx][NM_TEXT], label, NM_STR_CELLS);
+        strpack(nmStrings[p][idx][NM_INFO], info, NM_STR_CELLS);
+        strpack(nmStrings[p][idx][NM_DETAILS], details, NM_STR_CELLS);
+    #endif
+    NM_Write(p, idx, row);
+    return true;
+}
 
 
 // ----------------------------------------------------------------------------
@@ -229,8 +431,8 @@ static g_MenuListitemsModel[MAX_PLAYERS][MENU_MAX_LISTITEMS][E_MENU_MODEL_DATA];
 	#define MENU_INFO_MAX_WIDTH (600)
 #endif
 
-#if !defined _NOT_TD_CHAR_WIDTH_DEFINED
-#define _NOT_TD_CHAR_WIDTH_DEFINED
+#if !defined _NM_PRIVATE_WIDTH
+#define _NM_PRIVATE_WIDTH
 static const TDCharacterDefaultWidth[4] = {27, 20, 27, 20};
 static const TDCharacterWidth[4][176] = {
 	{
@@ -328,13 +530,13 @@ static const TDCharacterWidth[4][176] = {
 	}
 };
 
-stock GetTextDrawCharacterWidth(character, font, bool:proportional = true)
+static stock Internal_MenuCharWidth(character, font, bool:proportional = true)
 {
 	if(!(0 <= font <= 3) || !(0 <= character < 176)) return 0;
 	if(!proportional || character >= sizeof(TDCharacterWidth[])) return TDCharacterDefaultWidth[font];
 	return TDCharacterWidth[font][character];
 }
-#endif // _NOT_TD_CHAR_WIDTH_DEFINED
+#endif // _NM_PRIVATE_WIDTH
 
 static stock GetMenuInfoLineCount(const message[], maxwidth = MENU_INFO_MAX_WIDTH)
 {
@@ -347,7 +549,7 @@ static stock GetMenuInfoLineCount(const message[], maxwidth = MENU_INFO_MAX_WIDT
 			i += 3;
 			continue;
 		}
-		new charWidth = GetTextDrawCharacterWidth(c, 1, true);
+		new charWidth = Internal_MenuCharWidth(c, 1, true);
 		if(size + charWidth > maxwidth) { lines++; size = charWidth; }
 		else size += charWidth;
 		i++;
@@ -371,66 +573,75 @@ static stock GetMenuInfoLineCount(const message[], maxwidth = MENU_INFO_MAX_WIDT
 // Soporta tildes (mayusculas y minusculas), ene y puntuacion especial.
 // Parametros:
 //   text[] - Texto con caracteres latinos (cp1252)
-// Retorna: string con codigos de GTA charset listos para PlayerTextDrawSetString
-static stock TextDrawFixedLatinoText(const text[])
+// Permite convertir en el mismo buffer, sin devolver una copia de 1024 celdas.
+static stock Internal_LatinoText(const text[], string[], capacity = sizeof string)
 {
-	new string[1024];
 	new len = strlen(text);
-	if(len >= sizeof(string)) len = sizeof(string) - 1;
+	if(len >= capacity) len = capacity - 1;
 
 	for(new i = 0; i < len; i++)
 	{
 		switch(text[i] & 0xFF)
 		{
-			case 0xE0: string[i] = 151; // a grave
-			case 0xE1: string[i] = 152; // a acute
-			case 0xE2: string[i] = 153; // a circumflex
-			case 0xE4: string[i] = 154; // a umlaut
-			case 0xC0: string[i] = 128; // A grave
-			case 0xC1: string[i] = 129; // A acute
-			case 0xC2: string[i] = 130; // A circumflex
-			case 0xC4: string[i] = 131; // A umlaut
-			case 0xE8: string[i] = 157; // e grave
-			case 0xE9: string[i] = 158; // e acute
-			case 0xEA: string[i] = 159; // e circumflex
-			case 0xEB: string[i] = 160; // e umlaut
-			case 0xC8: string[i] = 134; // E grave
-			case 0xC9: string[i] = 135; // E acute
-			case 0xCA: string[i] = 136; // E circumflex
-			case 0xCB: string[i] = 137; // E umlaut
-			case 0xEC: string[i] = 161; // i grave
-			case 0xED: string[i] = 162; // i acute
-			case 0xEE: string[i] = 163; // i circumflex
-			case 0xEF: string[i] = 164; // i umlaut
-			case 0xCC: string[i] = 138; // I grave
-			case 0xCD: string[i] = 139; // I acute
-			case 0xCE: string[i] = 140; // I circumflex
-			case 0xCF: string[i] = 141; // I umlaut
-			case 0xF2: string[i] = 165; // o grave
-			case 0xF3: string[i] = 166; // o acute
-			case 0xF4: string[i] = 167; // o circumflex
-			case 0xF6: string[i] = 168; // o umlaut
-			case 0xD2: string[i] = 142; // O grave
-			case 0xD3: string[i] = 143; // O acute
-			case 0xD4: string[i] = 144; // O circumflex
-			case 0xD6: string[i] = 145; // O umlaut
-			case 0xF9: string[i] = 169; // u grave
-			case 0xFA: string[i] = 170; // u acute
-			case 0xFB: string[i] = 171; // u circumflex
-			case 0xFC: string[i] = 172; // u umlaut
-			case 0xD9: string[i] = 146; // U grave
-			case 0xDA: string[i] = 147; // U acute
-			case 0xDB: string[i] = 148; // U circumflex
-			case 0xDC: string[i] = 149; // U umlaut
-			case 0xF1: string[i] = 174; // n tilde
-			case 0xD1: string[i] = 173; // N tilde
-			case 0xBF: string[i] = 175; // inverted ?
-			case 0xA1: string[i] = 64;  // inverted !
-			default: string[i] = text[i];
+			case '%':         string[i] = 37;
+			case '&':         string[i] = 38;
+			case '\xa1':      string[i] = 64;
+			case '\xb0':      string[i] = 124;
+			case '\xc0':      string[i] = 128;
+			case '\xc1':      string[i] = 129;
+			case '\xc2':      string[i] = 130;
+			case '\xc4',
+			     '\xc3':      string[i] = 131;
+			case '\xc7':      string[i] = 133;
+			case '\xc8':      string[i] = 134;
+			case '\xc9':      string[i] = 135;
+			case '\xca':      string[i] = 136;
+			case '\xcb':      string[i] = 137;
+			case '\xcc':      string[i] = 138;
+			case '\xcd':      string[i] = 139;
+			case '\xce':      string[i] = 140;
+			case '\xcf':      string[i] = 141;
+			case '\xd2':      string[i] = 142;
+			case '\xd3':      string[i] = 143;
+			case '\xd4':      string[i] = 144;
+			case '\xd6',
+			     '\xd5':      string[i] = 145;
+			case '\xd9':      string[i] = 146;
+			case '\xda':      string[i] = 147;
+			case '\xdb':      string[i] = 148;
+			case '\xdc':      string[i] = 149;
+			case '\xe0':      string[i] = 151;
+			case '\xe1':      string[i] = 152;
+			case '\xe2':      string[i] = 153;
+			case '\xe4',
+			     '\xe3':      string[i] = 154;
+			case '\xe7':      string[i] = 156;
+			case '\xe8':      string[i] = 157;
+			case '\xe9':      string[i] = 158;
+			case '\xea':      string[i] = 159;
+			case '\xeb':      string[i] = 160;
+			case '\xec':      string[i] = 161;
+			case '\xed':      string[i] = 162;
+			case '\xee':      string[i] = 163;
+			case '\xef':      string[i] = 164;
+			case '\xf2':      string[i] = 165;
+			case '\xf3':      string[i] = 166;
+			case '\xf4':      string[i] = 167;
+			case '\xf6',
+			     '\xf5':      string[i] = 168;
+			case '\xf9':      string[i] = 169;
+			case '\xfa':      string[i] = 170;
+			case '\xfb':      string[i] = 171;
+			case '\xfc':      string[i] = 172;
+			case '\xd1':      string[i] = 173;
+			case '\xf1':      string[i] = 174;
+			case '\xbf':      string[i] = 175;
+			case '`':         string[i] = 177;
+			default:          string[i] = text[i];
 		}
 	}
 	string[len] = EOS;
-	return string;
+	return len;
 }
 
 /**
@@ -444,115 +655,228 @@ static stock TextDrawFixedLatinoText(const text[])
  *   d88P        888     888   "Y8888   "Y8888888P"  888    "Y888888  "Y8888888P"   88888P'
  */
 
+// SetString actualiza el texto visible. Solo el estilo y el modelo requieren otro Show.
+static stock Internal_MenuVisible(playerid, E_MENU_TD:slot, bool:visible, bool:refresh = false)
+{
+	if(!refresh && g_MenuVisible[playerid][slot] == visible) return 0;
+	new PlayerText:td = g_MenuTD[playerid][g_MenuTDID[playerid][slot]];
+	if(visible) PlayerTextDrawShow(playerid, td);
+	else PlayerTextDrawHide(playerid, td);
+	g_MenuVisible[playerid][slot] = visible;
+	return 1;
+}
+
 // Actualiza la info box y el panel de visualizacion del item seleccionado.
 // Muestra/oculta la info box y escala la caja al numero real de lineas de texto.
 // Muestra/oculta el panel de modelo 3D segun si el item tiene modelid != -1.
 // Parametros:
 //   playerid - ID del jugador
+// Cache only the properties sent to the current player's preview TD.
+#if MENU_PREVIEW_CACHE
+static nmLastModel[MAX_PLAYERS][E_MENU_MODEL_DATA];
+static bool:nmModelValid[MAX_PLAYERS];
+#endif
+#if MENU_PREVIEW_DELAY > 0
+static bool:nmWaiting[MAX_PLAYERS];
+static nmSince[MAX_PLAYERS], nmTarget[MAX_PLAYERS], nmSession[MAX_PLAYERS], nmTicket[MAX_PLAYERS];
+static nmClock, nmPending;
+#endif
+
+static stock NM_CancelPreview(p)
+{
+    #if MENU_PREVIEW_DELAY > 0
+        if(nmWaiting[p])
+        {
+            nmWaiting[p] = false;
+            if(--nmPending == 0)
+            {
+                KillTimer(nmClock);
+                nmClock = 0;
+            }
+        }
+    #else
+        #pragma unused p
+    #endif
+}
+
+static stock NM_Reset(p)
+{
+    NM_CancelPreview(p);
+    #if MENU_PREVIEW_DELAY > 0
+        nmSession[p]++;
+    #endif
+    #if MENU_PREVIEW_CACHE
+        nmModelValid[p] = false;
+    #endif
+    #if MENU_DYNAMIC_MEMORY
+        NM_Release(p);
+    #endif
+}
+
+static stock bool:NM_Matches(p, const row[E_MENU_MODEL_DATA])
+{
+    #if MENU_PREVIEW_CACHE
+        if(!nmModelValid[p]) return false;
+        for(new i; i <= _:E_MENU_MODEL_COLOR2; i++)
+            if(nmLastModel[p][i] != row[i]) return false;
+        return true;
+    #else
+        #pragma unused p, row
+        return false;
+    #endif
+}
+
+static stock NM_ApplyPreview(p, const row[E_MENU_MODEL_DATA])
+{
+    new PlayerText:td = g_MenuTD[p][g_MenuTDID[p][E_MENU_TD_MDL_PREVIEW]];
+    if(!NM_Matches(p, row))
+    {
+        PlayerTextDrawSetPreviewModel(p, td, row[E_MENU_MODEL_ID]);
+        PlayerTextDrawSetPreviewRot(p, td, row[E_MENU_MODEL_RX], row[E_MENU_MODEL_RY], row[E_MENU_MODEL_RZ], row[E_MENU_MODEL_ZOOM]);
+        PlayerTextDrawSetPreviewVehCol(p, td, row[E_MENU_MODEL_COLOR1], row[E_MENU_MODEL_COLOR2]);
+        #if MENU_PREVIEW_CACHE
+            nmLastModel[p] = row;
+            nmModelValid[p] = true;
+        #endif
+        Internal_MenuVisible(p, E_MENU_TD_MDL_PREVIEW, true, true);
+    }
+    else Internal_MenuVisible(p, E_MENU_TD_MDL_PREVIEW, true);
+}
+
+#if MENU_PREVIEW_DELAY > 0
+forward NM_PreviewTick();
+public NM_PreviewTick()
+{
+    new now = GetTickCount();
+    for(new p; p < MAX_PLAYERS && nmPending; p++)
+    {
+        if(!nmWaiting[p] || now - nmSince[p] < MENU_PREVIEW_DELAY) continue;
+        NM_CancelPreview(p);
+        if(nmTicket[p] != nmSession[p] || !g_MenuRows[p] || !IsPlayerConnected(p)) continue;
+        if(nmTarget[p] != g_MenuRenderedItem[p] || nmTarget[p] >= g_MenuRenderedTotal[p]) continue;
+        new row[E_MENU_MODEL_DATA];
+        NM_Read(p, nmTarget[p], row);
+        if(row[E_MENU_MODEL_ID] != -1) NM_ApplyPreview(p, row);
+    }
+    return 1;
+}
+#endif
+
+static stock NM_RequestPreview(p, idx, const row[E_MENU_MODEL_DATA])
+{
+    #if MENU_PREVIEW_DELAY > 0
+        if(g_MenuRenderedItem[p] >= 0 && !NM_Matches(p, row))
+        {
+            Internal_MenuVisible(p, E_MENU_TD_MDL_PREVIEW, false);
+            if(!nmClock) nmClock = SetTimer("NM_PreviewTick", 25, true);
+            if(nmClock)
+            {
+                if(!nmWaiting[p]) nmPending++;
+                nmWaiting[p] = true;
+                nmTarget[p] = idx;
+                nmTicket[p] = nmSession[p];
+                nmSince[p] = GetTickCount();
+                return 1;
+            }
+        }
+    #else
+        #pragma unused idx
+    #endif
+    NM_CancelPreview(p);
+    NM_ApplyPreview(p, row);
+    return 1;
+}
+
+
 static stock Internal_UpdateListitemInfo(playerid)
 {
 	new listitemid = (MenuInfo::E_PLAYER_MENU_LISTITEM[playerid] + (MenuInfo::E_PLAYER_MENU_PAGE[playerid] * MENU_MAX_LISTITEMS_PERPAGE));
 
 	// --- Info box del item ---
-	if(g_MenuListitemsInfo[playerid][listitemid]{0})
+	new row[E_MENU_MODEL_DATA], string[MENU_MAX_LISTITEM_SIZE];
+	NM_Read(playerid, listitemid, row);
+	if(NM_String(playerid, listitemid, NM_INFO, string))
 	{
-		new string[MENU_MAX_LISTITEM_SIZE];
-		strunpack(string, g_MenuListitemsInfo[playerid][listitemid]);
-
 		new lines = GetMenuInfoLineCount(string);
 		PlayerTextDrawLetterSize(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_INFO_BOX]], 0.0, float(lines));
 
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_INFO_BOX]]);
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_INFO_ICON]]);
-		PlayerTextDrawSetString(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_INFO_TEXT]], TextDrawFixedLatinoText(string));
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_INFO_TEXT]]);
+		Internal_MenuVisible(playerid, E_MENU_TD_INFO_BOX, true, true);
+		Internal_MenuVisible(playerid, E_MENU_TD_INFO_ICON, true);
+		Internal_LatinoText(string, string);
+		PlayerTextDrawSetString(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_INFO_TEXT]], string);
+		Internal_MenuVisible(playerid, E_MENU_TD_INFO_TEXT, true);
 	}
 	else
 	{
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_INFO_BOX]]);
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_INFO_ICON]]);
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_INFO_TEXT]]);
+		Internal_MenuVisible(playerid, E_MENU_TD_INFO_BOX, false);
+		Internal_MenuVisible(playerid, E_MENU_TD_INFO_ICON, false);
+		Internal_MenuVisible(playerid, E_MENU_TD_INFO_TEXT, false);
 	}
 
 	// --- Panel de visualizacion de modelo ---
-	if(g_MenuListitemsModel[playerid][listitemid][E_MENU_MODEL_ID] != -1)
+	if(row[E_MENU_MODEL_ID] != -1)
 	{
 		// Nombre del item en el panel
 		new itemName[MENU_MAX_LISTITEM_SIZE];
-		strunpack(itemName, g_MenuListitems[playerid][listitemid]);
-		PlayerTextDrawSetString(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_ITEM_NAME]], TextDrawFixedLatinoText(itemName));
-
-		// Preview del modelo
-		PlayerTextDrawSetPreviewModel(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_PREVIEW]],
-			g_MenuListitemsModel[playerid][listitemid][E_MENU_MODEL_ID]);
-		PlayerTextDrawSetPreviewRot(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_PREVIEW]],
-			g_MenuListitemsModel[playerid][listitemid][E_MENU_MODEL_RX],
-			g_MenuListitemsModel[playerid][listitemid][E_MENU_MODEL_RY],
-			g_MenuListitemsModel[playerid][listitemid][E_MENU_MODEL_RZ],
-			g_MenuListitemsModel[playerid][listitemid][E_MENU_MODEL_ZOOM]);
-		PlayerTextDrawSetPreviewVehCol(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_PREVIEW]],
-			g_MenuListitemsModel[playerid][listitemid][E_MENU_MODEL_COLOR1],
-			g_MenuListitemsModel[playerid][listitemid][E_MENU_MODEL_COLOR2]);
+		NM_String(playerid, listitemid, NM_TEXT, itemName);
+		Internal_LatinoText(itemName, itemName);
+		PlayerTextDrawSetString(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_ITEM_NAME]], itemName);
 
 		// Mostrar panel
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_CAPTION_BOX]]);
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_CAPTION_TITLE]]);
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_BG]]);
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_ITEM_NAME]]);
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_PREVIEW]]);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_CAPTION_BOX, true);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_CAPTION_TITLE, true);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_BG, true);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_ITEM_NAME, true);
+		NM_RequestPreview(playerid, listitemid, row);
 
 		// Descripcion del objeto (opcional)
-		if(g_MenuListitemsModel[playerid][listitemid][E_MENU_MODEL_INFO][0])
+		new modelInfo[MENU_MAX_LISTITEM_SIZE];
+		if(NM_String(playerid, listitemid, NM_DETAILS, modelInfo))
 		{
-			new modelInfo[MENU_MAX_LISTITEM_SIZE];
-			strunpack(modelInfo, g_MenuListitemsModel[playerid][listitemid][E_MENU_MODEL_INFO]);
-
-			// Escalar la caja segun las lineas reales del texto (igual que la info box del item)
 			new mdlLines = GetMenuInfoLineCount(modelInfo);
 			PlayerTextDrawLetterSize(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_BOX]], 0.0, float(mdlLines));
 
-			PlayerTextDrawSetString(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_TEXT]], TextDrawFixedLatinoText(modelInfo));
-			PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_BOX]]);
-			PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_ICON]]);
-			PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_TEXT]]);
+			Internal_LatinoText(modelInfo, modelInfo);
+			PlayerTextDrawSetString(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_TEXT]], modelInfo);
+			Internal_MenuVisible(playerid, E_MENU_TD_MDL_INFO_BOX, true, true);
+			Internal_MenuVisible(playerid, E_MENU_TD_MDL_INFO_ICON, true);
+			Internal_MenuVisible(playerid, E_MENU_TD_MDL_INFO_TEXT, true);
 		}
 		else
 		{
-			PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_BOX]]);
-			PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_ICON]]);
-			PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_TEXT]]);
+			Internal_MenuVisible(playerid, E_MENU_TD_MDL_INFO_BOX, false);
+			Internal_MenuVisible(playerid, E_MENU_TD_MDL_INFO_ICON, false);
+			Internal_MenuVisible(playerid, E_MENU_TD_MDL_INFO_TEXT, false);
 		}
 	}
 	else
 	{
 		// Sin modelo: ocultar todo el panel
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_CAPTION_BOX]]);
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_CAPTION_TITLE]]);
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_BG]]);
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_ITEM_NAME]]);
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_PREVIEW]]);
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_BOX]]);
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_ICON]]);
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_TEXT]]);
+		NM_CancelPreview(playerid);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_CAPTION_BOX, false);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_CAPTION_TITLE, false);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_BG, false);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_ITEM_NAME, false);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_PREVIEW, false);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_INFO_BOX, false);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_INFO_ICON, false);
+		Internal_MenuVisible(playerid, E_MENU_TD_MDL_INFO_TEXT, false);
 	}
 }
 
-// Destruye los TDs dinamicos y los recrea calculando posiciones verticales
-// segun el numero real de items en la pagina. Gestiona fondo, slots, info box y botones.
-// Parametros:
-//   playerid   - ID del jugador
-//   forceItems - Si > 0, usa ese valor como itemsInPage (creacion inicial sin parpadeo)
-static stock Internal_ResizeDynamicTDs(playerid, forceItems = 0)
+// Solo cambian las coordenadas si cambia la altura o aparece la barra.
+static stock Internal_ResizeDynamicTDs(playerid)
 {
-	// Cuantos items hay en la pagina actual
-	new
-		page        = MenuInfo::E_PLAYER_MENU_PAGE[playerid],
-		totalItems  = MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid],
-		pageStart   = (page * MENU_MAX_LISTITEMS_PERPAGE),
-		itemsInPage = (forceItems > 0) ? forceItems : (totalItems - pageStart);
-
+	new totalItems = MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid];
+	new itemsInPage = totalItems - MenuInfo::E_PLAYER_MENU_PAGE[playerid] * MENU_MAX_LISTITEMS_PERPAGE;
 	if(itemsInPage > MENU_MAX_LISTITEMS_PERPAGE) itemsInPage = MENU_MAX_LISTITEMS_PERPAGE;
-	if(itemsInPage < 1) itemsInPage = 1;
+	if(g_MenuRows[playerid] == itemsInPage &&
+		(g_MenuRenderedTotal[playerid] > MENU_MAX_LISTITEMS_PERPAGE) == (totalItems > MENU_MAX_LISTITEMS_PERPAGE))
+		return 0;
+
+	g_MenuRows[playerid] = itemsInPage;
+	for(new E_MENU_TD:i = E_MENU_TD_INFO_BOX; i <= E_MENU_TD_PREV_PAGE; i++)
+		g_MenuVisible[playerid][i] = false;
 
 	// Destruir todos los TDs dinamicos anteriores
 	for(new i = g_MenuTDDynamicStart[playerid]; i < g_MenuTDCount[playerid]; i++)
@@ -578,16 +902,16 @@ static stock Internal_ResizeDynamicTDs(playerid, forceItems = 0)
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, (float(itemsInPage) * 4.0 - 1.0) / 3.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
-	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 128);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 618.0, 0.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	PlayerTextDrawShow(playerid,            g_MenuTD[playerid][g_MenuTDCount[playerid]++]);
 
 	// [6..6+N] Slots de items - solo los que caben en la pagina
-	for(new i; i < MENU_MAX_LISTITEMS_PERPAGE; i++)
+	for(new i; i < g_MenuRows[playerid]; i++)
 	{
 		g_MenuTD[playerid][g_MenuTDCount[playerid]] = CreatePlayerTextDraw(playerid, 496.0, (listY + (MENU_ITEM_PADDING * float(i))), "_");
 		PlayerTextDrawBackgroundColor(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
@@ -595,12 +919,12 @@ static stock Internal_ResizeDynamicTDs(playerid, forceItems = 0)
 		PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.2, 1.0);
 		PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 		PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-		PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+		PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 		PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
-		PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+		PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 		PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 0x00000000);
 		PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 618.0, 10.0);
-		PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+		PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], g_MenuSelectable[playerid]);
 		g_MenuTDID[playerid][E_MENU_TD_LISTITEMS][i] = g_MenuTDCount[playerid]++;
 	}
 
@@ -611,12 +935,12 @@ static stock Internal_ResizeDynamicTDs(playerid, forceItems = 0)
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 1.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
-	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 128);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 618.0, 0.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	g_MenuTDID[playerid][E_MENU_TD_INFO_BOX] = g_MenuTDCount[playerid]++;
 
 	// [N+2] Icono info - Y dinamica
@@ -626,12 +950,12 @@ static stock Internal_ResizeDynamicTDs(playerid, forceItems = 0)
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.159, 0.899);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
-	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 10.0, 10.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	g_MenuTDID[playerid][E_MENU_TD_INFO_ICON] = g_MenuTDCount[playerid]++;
 
 	// [N+3] Texto info - Y dinamica
@@ -641,12 +965,12 @@ static stock Internal_ResizeDynamicTDs(playerid, forceItems = 0)
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.18, 1.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 616.0, 0.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	g_MenuTDID[playerid][E_MENU_TD_INFO_TEXT] = g_MenuTDCount[playerid]++;
 
 	// [N+4] Barra de fondo de navegacion - mismo color que captionBoxColor
@@ -656,73 +980,70 @@ static stock Internal_ResizeDynamicTDs(playerid, forceItems = 0)
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 1.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
-	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], MenuInfo::E_PLAYER_MENU_CAPTION_BOX_COLOR[playerid]);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 618.0, 0.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	// Oculto por defecto, Internal_UpdateListitems lo muestra si hay mas de una pagina
 	g_MenuTDID[playerid][E_MENU_TD_NAV_BAR] = g_MenuTDCount[playerid]++;
 
 	// [N+5] Boton "<< Anterior"
 	new prevBtnText[MENU_MAX_LISTITEM_SIZE];
 	format(prevBtnText, MENU_MAX_LISTITEM_SIZE, "%s", MenuInfo::E_PLAYER_MENU_BACK_BTN[playerid]);
-	g_MenuTD[playerid][g_MenuTDCount[playerid]] = CreatePlayerTextDraw(playerid, 528.0, navBarY, TextDrawFixedLatinoText(prevBtnText));
+	Internal_LatinoText(prevBtnText, prevBtnText);
+	g_MenuTD[playerid][g_MenuTDCount[playerid]] = CreatePlayerTextDraw(playerid, 528.0, navBarY, prevBtnText);
 	PlayerTextDrawAlignment(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 2);
 	PlayerTextDrawBackgroundColor(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 200);
 	PlayerTextDrawFont(playerid,            g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.18, 1.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 10.0, 60.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], g_MenuSelectable[playerid]);
 	g_MenuTDID[playerid][E_MENU_TD_PREV_PAGE] = g_MenuTDCount[playerid]++;
 
 	// [N+6] Boton "Siguiente >>"
 	new nextBtnText[MENU_MAX_LISTITEM_SIZE];
 	format(nextBtnText, MENU_MAX_LISTITEM_SIZE, "%s", MenuInfo::E_PLAYER_MENU_NEXT_BTN[playerid]);
-	g_MenuTD[playerid][g_MenuTDCount[playerid]] = CreatePlayerTextDraw(playerid, 585.0, navBarY, TextDrawFixedLatinoText(nextBtnText));
+	Internal_LatinoText(nextBtnText, nextBtnText);
+	g_MenuTD[playerid][g_MenuTDCount[playerid]] = CreatePlayerTextDraw(playerid, 585.0, navBarY, nextBtnText);
 	PlayerTextDrawAlignment(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 2);
 	PlayerTextDrawBackgroundColor(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 200);
 	PlayerTextDrawFont(playerid,            g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.18, 1.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 10.0, 60.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], g_MenuSelectable[playerid]);
 	g_MenuTDID[playerid][E_MENU_TD_NEXT_PAGE] = g_MenuTDCount[playerid]++;
+	return 1;
 }
 
-// Redibuja los items de la pagina actual, actualiza el contador X/Total,
-// aplica resaltado al seleccionado y gestiona la visibilidad de la barra de navegacion.
-// Parametros:
-//   playerid - ID del jugador
 static stock Internal_UpdateListitems(playerid)
 {
-	new string[MENU_MAX_LISTITEM_SIZE];
+	new total = MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid];
+	new selected = MenuInfo::E_PLAYER_MENU_LISTITEM[playerid];
+	new page = MenuInfo::E_PLAYER_MENU_PAGE[playerid];
+	new current = page * MENU_MAX_LISTITEMS_PERPAGE + selected;
+	new previous = g_MenuRenderedItem[playerid];
+	if(previous == current && g_MenuRenderedTotal[playerid] == total) return 0;
 
-	// Actualizar contador "X/Total"
-	new listitem = ((MenuInfo::E_PLAYER_MENU_LISTITEM[playerid] + (MenuInfo::E_PLAYER_MENU_PAGE[playerid] * MENU_MAX_LISTITEMS_PERPAGE)) + 1);
-	format(string, sizeof string, "%i/%i", listitem, MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid]);
+	new resized = Internal_ResizeDynamicTDs(playerid);
+	new bool:reload = (resized || previous / MENU_MAX_LISTITEMS_PERPAGE != page);
+	new string[MENU_MAX_LISTITEM_SIZE];
+	format(string, sizeof string, "%i/%i", current + 1, total);
 	PlayerTextDrawSetString(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_LISTITEM_COUNT]], string);
 
-	for(new i; i < MENU_MAX_LISTITEMS_PERPAGE; i++)
+	// En la misma pagina solo cambia el estilo de la fila anterior y la nueva.
+	for(new i; i < g_MenuRows[playerid]; i++)
 	{
-		listitem = (i + (MenuInfo::E_PLAYER_MENU_PAGE[playerid] * MENU_MAX_LISTITEMS_PERPAGE));
-
-		// Ocultar slots que superan el total de items
-		if(listitem >= MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid])
-		{
-			PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_LISTITEMS][i]]);
-			continue;
-		}
-
-		// Resaltar item seleccionado (blanco sobre fondo oscuro) vs normal (gris)
+		if(!reload && i != selected && i != previous % MENU_MAX_LISTITEMS_PERPAGE) continue;
 		if(i == MenuInfo::E_PLAYER_MENU_LISTITEM[playerid])
 		{
 			PlayerTextDrawColor(playerid,    g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_LISTITEMS][i]], 200);
@@ -734,58 +1055,44 @@ static stock Internal_UpdateListitems(playerid)
 			PlayerTextDrawBoxColor(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_LISTITEMS][i]], 0x00000000);
 		}
 
-		strunpack(string, g_MenuListitems[playerid][listitem]);
-		PlayerTextDrawSetString(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_LISTITEMS][i]], TextDrawFixedLatinoText(string));
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_LISTITEMS][i]]);
+		new PlayerText:row = g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_LISTITEMS][i]];
+		if(reload)
+		{
+			NM_String(playerid, page * MENU_MAX_LISTITEMS_PERPAGE + i, NM_TEXT, string);
+			Internal_LatinoText(string, string);
+			PlayerTextDrawSetString(playerid, row, string);
+		}
+		PlayerTextDrawShow(playerid, row);
 	}
 
-	Internal_UpdateListitemInfo(playerid);
-
-	// Mostrar/ocultar barra de navegacion y botones segun paginas disponibles
-	new totalPages  = MENU_COUNT_PAGES(MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid], MENU_MAX_LISTITEMS_PERPAGE);
-	new bool:hasPrev = (MenuInfo::E_PLAYER_MENU_PAGE[playerid] > 0);
-	new bool:hasNext = ((MenuInfo::E_PLAYER_MENU_PAGE[playerid] + 1) < totalPages);
-
-	// La barra de fondo solo se muestra si hay al menos un boton visible
-	if(hasPrev || hasNext)
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_NAV_BAR]]);
-	else
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_NAV_BAR]]);
-
-	if(hasNext)
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_NEXT_PAGE]]);
-	else
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_NEXT_PAGE]]);
-
-	if(hasPrev)
-		PlayerTextDrawShow(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_PREV_PAGE]]);
-	else
-		PlayerTextDrawHide(playerid, g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_PREV_PAGE]]);
+	if(resized || previous != current) Internal_UpdateListitemInfo(playerid);
+	Internal_MenuVisible(playerid, E_MENU_TD_NAV_BAR, total > MENU_MAX_LISTITEMS_PERPAGE);
+	Internal_MenuVisible(playerid, E_MENU_TD_NEXT_PAGE, (page + 1) * MENU_MAX_LISTITEMS_PERPAGE < total);
+	Internal_MenuVisible(playerid, E_MENU_TD_PREV_PAGE, page > 0);
+	g_MenuRenderedItem[playerid] = current;
+	g_MenuRenderedTotal[playerid] = total;
+	return 1;
 }
 
 // Destruye todos los textdraws del menu y limpia el estado del jugador.
-// Restaura movimiento, cancela cursor y limpia arrays de items para evitar datos viejos.
+// Restaura movimiento y cancela el cursor.
 // Parametros:
 //   playerid - ID del jugador
 static stock Internal_DestroyMenu(playerid)
 {
+	NM_Reset(playerid);
 	for(new i; i < g_MenuTDCount[playerid]; i++)
 		PlayerTextDrawDestroy(playerid, g_MenuTD[playerid][i]);
 
 	g_MenuTDCount[playerid]                = 0;
 	MenuInfo::E_PLAYER_MENU_ID[playerid][0] = EOS;
 
-	// Limpiar arrays de items para que no queden datos viejos al abrir el siguiente menu
-	for(new i; i < MENU_MAX_LISTITEMS; i++)
-	{
-		g_MenuListitems[playerid][i]{0}     = EOS;
-		g_MenuListitemsInfo[playerid][i]{0} = EOS;
-		g_MenuListitemsModel[playerid][i][E_MENU_MODEL_ID]     = -1;
-		g_MenuListitemsModel[playerid][i][E_MENU_MODEL_INFO][0] = EOS;
-	}
+	// Cada alta sobrescribe sus datos. No recorrer toda la capacidad al cerrar.
+	g_MenuRows[playerid] = 0;
 
-	TogglePlayerControllable(playerid, 1);
-	CancelSelectTextDraw(playerid);
+	TogglePlayerControllable(playerid, true);
+	if(g_MenuSelectable[playerid]) CancelSelectTextDraw(playerid);
+	g_MenuSelectable[playerid] = false;
 }
 
 /**
@@ -846,24 +1153,20 @@ stock ShowPlayerMenu(playerid, const menuid[], const caption[], const type[] = "
 #define ShowPlayerMenu(%0,%1, \
 	Internal_ShowPlayerMenu(%0, #%1,
 
-stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const type[] = "Options", captionTextColor = 0xB1B1B1FF, captionBoxColor = 0x1B1B1BFF, const nextbutton[] = "Next >>", const backbutton[] = "<< Back")
+stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const type[] = MENU_DEFAULT_TYPE, captionTextColor = 0xB1B1B1FF, captionBoxColor = 0x1B1B1BFF, const nextbutton[] = MENU_DEFAULT_NEXT, const backbutton[] = MENU_DEFAULT_BACK)
 {
 	if(playerid < 0 || playerid >= MAX_PLAYERS) return 0;
 
-	// Destroy any previously active menu and clear item buffers
+	NM_Reset(playerid);
+	// Destroy any previously active menu (each added item overwrites its own data)
 	for(new i; i < g_MenuTDCount[playerid]; i++)
 	{
 		PlayerTextDrawDestroy(playerid, g_MenuTD[playerid][i]);
 	}
 	g_MenuTDCount[playerid] = 0;
-	for(new i; i < MENU_MAX_LISTITEMS; i++)
-	{
-		g_MenuListitems[playerid][i]{0} = EOS;
-		g_MenuListitemsInfo[playerid][i]{0} = EOS;
-		g_MenuListitemsModel[playerid][i][E_MENU_MODEL_ID] = -1;
-		g_MenuListitemsModel[playerid][i][E_MENU_MODEL_INFO][0] = EOS;
-	}
+	g_MenuRows[playerid] = 0;
 
+	new headerText[1024];
 	// [0] Fondo del caption
 	g_MenuTD[playerid][g_MenuTDCount[playerid]] = CreatePlayerTextDraw(playerid, 496.0, 106.0, "_box_");
 	PlayerTextDrawBackgroundColor(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 128);
@@ -871,26 +1174,27 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 3.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
-	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], captionBoxColor);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 618.0, 0.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	PlayerTextDrawShow(playerid,            g_MenuTD[playerid][g_MenuTDCount[playerid]++]);
 
 	// [1] Titulo del menu
-	g_MenuTD[playerid][g_MenuTDCount[playerid]] = CreatePlayerTextDraw(playerid, 557.0, 113.0, TextDrawFixedLatinoText(caption));
+	Internal_LatinoText(caption, headerText);
+	g_MenuTD[playerid][g_MenuTDCount[playerid]] = CreatePlayerTextDraw(playerid, 557.0, 113.0, headerText);
 	PlayerTextDrawAlignment(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 2);
 	PlayerTextDrawBackgroundColor(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 150);
 	PlayerTextDrawFont(playerid,            g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.3, 1.5);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], captionTextColor);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 122.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	PlayerTextDrawShow(playerid,            g_MenuTD[playerid][g_MenuTDCount[playerid]++]);
 
 	// [2] Fondo de la barra de subtitulo
@@ -900,27 +1204,28 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 1.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
-	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 421075300);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 618.0, 0.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	PlayerTextDrawShow(playerid,            g_MenuTD[playerid][g_MenuTDCount[playerid]++]);
 
 	// Convertir tipo a mayusculas
 
 	// [3] Subtitulo (tipo de menu)
-	g_MenuTD[playerid][g_MenuTDCount[playerid]] = CreatePlayerTextDraw(playerid, 498.0, 136.0, TextDrawFixedLatinoText(type));
+	Internal_LatinoText(type, headerText);
+	g_MenuTD[playerid][g_MenuTDCount[playerid]] = CreatePlayerTextDraw(playerid, 498.0, 136.0, headerText);
 	PlayerTextDrawBackgroundColor(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 150);
 	PlayerTextDrawFont(playerid,            g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.2, 1.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 130.0, 0.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	PlayerTextDrawShow(playerid,            g_MenuTD[playerid][g_MenuTDCount[playerid]++]);
 
 	// [4] Contador de item (X/Total), alineado a la derecha
@@ -931,9 +1236,9 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.2, 1.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	PlayerTextDrawShow(playerid,            g_MenuTD[playerid][g_MenuTDCount[playerid]]);
 	g_MenuTDID[playerid][E_MENU_TD_LISTITEM_COUNT] = g_MenuTDCount[playerid]++;
 
@@ -945,12 +1250,12 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 3.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
-	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], captionBoxColor);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 480.0, 0.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	g_MenuTDID[playerid][E_MENU_TD_MDL_CAPTION_BOX] = g_MenuTDCount[playerid]++;
 
 	// [6] Titulo MENU_PREVIEW_TITLE
@@ -961,10 +1266,10 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.3, 1.5);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], captionTextColor);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 80.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	g_MenuTDID[playerid][E_MENU_TD_MDL_CAPTION_TITLE] = g_MenuTDCount[playerid]++;
 
 	// [7] Fondo del area del modelo
@@ -974,12 +1279,12 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 8.2);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
-	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 128);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 480.0, 0.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	g_MenuTDID[playerid][E_MENU_TD_MDL_BG] = g_MenuTDCount[playerid]++;
 
 	// [8] Nombre del item seleccionado
@@ -990,10 +1295,10 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.18, 1.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 80.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	g_MenuTDID[playerid][E_MENU_TD_MDL_ITEM_NAME] = g_MenuTDCount[playerid]++;
 
 	// [9] Preview Font 5 del modelo
@@ -1003,13 +1308,10 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 0.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 60.0, 60.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetPreviewModel(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetPreviewRot(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 0.0, 0.0, 1.0);
-	PlayerTextDrawSetPreviewVehCol(playerid,g_MenuTD[playerid][g_MenuTDCount[playerid]], 0, 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	g_MenuTDID[playerid][E_MENU_TD_MDL_PREVIEW] = g_MenuTDCount[playerid]++;
 
 	// [10] Fondo de la descripcion del modelo
@@ -1019,12 +1321,12 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.0, 1.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
-	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 128);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 480.0, 0.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_BOX] = g_MenuTDCount[playerid]++;
 
 	// [11] Icono LD_CHAT:badchat
@@ -1034,12 +1336,12 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.158, 0.898);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
-	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawUseBox(playerid,          g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawBoxColor(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 10.0, 10.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_ICON] = g_MenuTDCount[playerid]++;
 
 	// [12] Texto de descripcion del modelo
@@ -1049,10 +1351,10 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	PlayerTextDrawLetterSize(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0.18, 1.0);
 	PlayerTextDrawColor(playerid,           g_MenuTD[playerid][g_MenuTDCount[playerid]], -1);
 	PlayerTextDrawSetOutline(playerid,      g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
-	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], 1);
+	PlayerTextDrawSetProportional(playerid, g_MenuTD[playerid][g_MenuTDCount[playerid]], true);
 	PlayerTextDrawSetShadow(playerid,       g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
 	PlayerTextDrawTextSize(playerid,        g_MenuTD[playerid][g_MenuTDCount[playerid]], 478.0, 0.0);
-	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], 0);
+	PlayerTextDrawSetSelectable(playerid,   g_MenuTD[playerid][g_MenuTDCount[playerid]], false);
 	g_MenuTDID[playerid][E_MENU_TD_MDL_INFO_TEXT] = g_MenuTDCount[playerid]++;
 
 	// Inicializar estado del menu ANTES de crear los TDs dinamicos,
@@ -1061,19 +1363,24 @@ stock Internal_ShowPlayerMenu(playerid, const menuid[], const caption[], const t
 	MenuInfo::E_PLAYER_MENU_PAGE[playerid]              = 0;
 	MenuInfo::E_PLAYER_MENU_LISTITEM[playerid]          = 0;
 	MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid]   = 0;
-	MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid]         = 0;
+	MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid]         = GetTickCount() - 200;
 	MenuInfo::E_PLAYER_MENU_CAPTION_BOX_COLOR[playerid] = captionBoxColor;
 	format(MenuInfo::E_PLAYER_MENU_NEXT_BTN[playerid], MENU_MAX_LISTITEM_SIZE, "%s", nextbutton);
 	format(MenuInfo::E_PLAYER_MENU_BACK_BTN[playerid], MENU_MAX_LISTITEM_SIZE, "%s", backbutton);
 
-	// A partir de aqui los TDs son dinamicos.
-	// Los creamos ahora con size maximo (MENU_MAX_LISTITEMS_PERPAGE) para que el
-	// jugador vea el menu completo desde el primer frame sin parpadeo.
-	// AddPlayerMenuItemModel solo actualiza contenido, no recrea TDs.
+	// La lista se crea al finalizar, una vez conocido el numero de filas.
+	#if MENU_PC_SELECTABLE
+		g_MenuSelectable[playerid] = true;
+	#else
+		g_MenuSelectable[playerid] = !!MENU_IS_ANDROID(playerid);
+	#endif
 	g_MenuTDDynamicStart[playerid] = g_MenuTDCount[playerid];
-	Internal_ResizeDynamicTDs(playerid, MENU_MAX_LISTITEMS_PERPAGE);
+	g_MenuRenderedItem[playerid] = -1;
+	g_MenuRenderedTotal[playerid] = 0;
+	for(new E_MENU_TD:i = E_MENU_TD_INFO_BOX; i < E_MENU_TD; i++)
+		g_MenuVisible[playerid][i] = false;
 
-	TogglePlayerControllable(playerid, 0);
+	TogglePlayerControllable(playerid, false);
 	return 1;
 }
 
@@ -1109,35 +1416,17 @@ stock AddPlayerMenuItemModel(playerid, const text[], const info[] = "", modelid 
 
 	new idx = MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid];
 
-	strpack(g_MenuListitems[playerid][idx],     text, MENU_MAX_LISTITEM_SIZE);
-	strpack(g_MenuListitemsInfo[playerid][idx], info, MENU_MAX_LISTITEM_SIZE);
-
-	// Guardar datos del modelo (o marcar como sin modelo)
-	g_MenuListitemsModel[playerid][idx][E_MENU_MODEL_ID]     = modelid;
-	g_MenuListitemsModel[playerid][idx][E_MENU_MODEL_RX]     = rx;
-	g_MenuListitemsModel[playerid][idx][E_MENU_MODEL_RY]     = ry;
-	g_MenuListitemsModel[playerid][idx][E_MENU_MODEL_RZ]     = rz;
-	g_MenuListitemsModel[playerid][idx][E_MENU_MODEL_ZOOM]   = zoom;
-	g_MenuListitemsModel[playerid][idx][E_MENU_MODEL_COLOR1] = color1;
-	g_MenuListitemsModel[playerid][idx][E_MENU_MODEL_COLOR2] = color2;
-	strpack(g_MenuListitemsModel[playerid][idx][E_MENU_MODEL_INFO], modelinfo, MENU_MAX_LISTITEM_SIZE);
+	new row[E_MENU_MODEL_DATA];
+	row[E_MENU_MODEL_ID] = modelid;
+	row[E_MENU_MODEL_RX] = rx;
+	row[E_MENU_MODEL_RY] = ry;
+	row[E_MENU_MODEL_RZ] = rz;
+	row[E_MENU_MODEL_ZOOM] = zoom;
+	row[E_MENU_MODEL_COLOR1] = color1;
+	row[E_MENU_MODEL_COLOR2] = color2;
+	if(!NM_Store(playerid, idx, text, info, modelinfo, row)) return 0;
 
 	MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid]++;
-
-	new page      = MenuInfo::E_PLAYER_MENU_PAGE[playerid];
-	new pageStart = page * MENU_MAX_LISTITEMS_PERPAGE;
-	new pageEnd   = pageStart + MENU_MAX_LISTITEMS_PERPAGE;
-	new total     = MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid];
-
-	// Solo actualizar la vista cuando ya tenemos todos los items de la pagina visible
-	// (el ultimo item de la pagina) o cuando cambia el numero de paginas.
-	// Asi el jugador ve el menu completo de golpe, sin parpadeo ni contador subiendo.
-	new bool:ultimoDePaginaVisible = (idx < pageEnd && total == pageEnd);
-	new bool:ultimoItemTotal       = (total == MENU_MAX_LISTITEMS);
-	new bool:primerDeNuevaPag      = (total > MENU_MAX_LISTITEMS_PERPAGE && (total % MENU_MAX_LISTITEMS_PERPAGE) == 1);
-
-	if(ultimoDePaginaVisible || ultimoItemTotal || primerDeNuevaPag)
-		Internal_UpdateListitems(playerid);
 
 	return 1;
 }
@@ -1170,10 +1459,21 @@ stock FinalizePlayerMenu(playerid)
 	if(playerid < 0 || playerid >= MAX_PLAYERS)  return 0;
 	if(!MenuInfo::E_PLAYER_MENU_ID[playerid][0]) return 0;
 
-	Internal_ResizeDynamicTDs(playerid);
+	#if MENU_DYNAMIC_MEMORY
+		if(nmFailed[playerid])
+		{
+			Internal_DestroyMenu(playerid);
+			return 0;
+		}
+	#endif
+	if(!MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid])
+	{
+		Internal_DestroyMenu(playerid);
+		return 0;
+	}
 	Internal_UpdateListitems(playerid);
 
-	SelectTextDraw(playerid, MENU_CURSOR_COLOR);
+	if(g_MenuSelectable[playerid]) SelectTextDraw(playerid, MENU_CURSOR_COLOR);
 	return 1;
 }
 
@@ -1196,10 +1496,12 @@ stock RemovePlayerMenuItemModel(playerid, listitem)
 	if(!MenuInfo::E_PLAYER_MENU_ID[playerid][0])                                     return 0;
 	if(listitem < 0 || listitem >= MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid]) return 0;
 
-	g_MenuListitemsModel[playerid][listitem][E_MENU_MODEL_ID]     = -1;
-	g_MenuListitemsModel[playerid][listitem][E_MENU_MODEL_INFO][0] = EOS;
+	new row[E_MENU_MODEL_DATA];
+	NM_Read(playerid, listitem, row);
+	row[E_MENU_MODEL_ID] = -1;
+	NM_Write(playerid, listitem, row);
 
-	if(listitem == GetPlayerMenuListitem(playerid))
+	if(g_MenuRows[playerid] && listitem == GetPlayerMenuListitem(playerid))
 		Internal_UpdateListitemInfo(playerid);
 
 	return 1;
@@ -1343,8 +1645,7 @@ stock bool:SetPlayerMenuListitem(playerid, listitem)
 	MenuInfo::E_PLAYER_MENU_PAGE[playerid]     = (listitem / MENU_MAX_LISTITEMS_PERPAGE);
 	MenuInfo::E_PLAYER_MENU_LISTITEM[playerid] = (listitem % MENU_MAX_LISTITEMS_PERPAGE);
 
-	Internal_ResizeDynamicTDs(playerid);
-	Internal_UpdateListitems(playerid);
+	if(g_MenuRows[playerid]) Internal_UpdateListitems(playerid);
 	return true;
 }
 
@@ -1362,7 +1663,9 @@ stock bool:SetPlayerMenuListitem(playerid, listitem)
 // Inicializa el contador de TDs y limpia el ID de menu al conectarse el jugador.
 public OnPlayerConnect(playerid)
 {
+	NM_Reset(playerid);
 	g_MenuTDCount[playerid] = 0;
+	g_MenuRows[playerid] = 0;
 	MenuInfo::E_PLAYER_MENU_ID[playerid][0] = EOS;
 
 	#if defined NMNU_OnPlayerConnect
@@ -1379,6 +1682,25 @@ public OnPlayerConnect(playerid)
 #define OnPlayerConnect NMNU_OnPlayerConnect
 #if defined NMNU_OnPlayerConnect
 	forward NMNU_OnPlayerConnect(playerid);
+#endif
+
+public OnGameModeExit()
+{
+	for(new p; p < MAX_PLAYERS; p++) NM_Reset(p);
+	#if defined NMNU_OnGameModeExit
+		return NMNU_OnGameModeExit();
+	#else
+		return 1;
+	#endif
+}
+#if defined _ALS_OnGameModeExit
+	#undef OnGameModeExit
+#else
+	#define _ALS_OnGameModeExit
+#endif
+#define OnGameModeExit NMNU_OnGameModeExit
+#if defined NMNU_OnGameModeExit
+	forward NMNU_OnGameModeExit();
 #endif
 
 public OnPlayerDisconnect(playerid, reason)
@@ -1409,12 +1731,18 @@ public OnPlayerDisconnect(playerid, reason)
 // Captura ENTER (KEY_SECONDARY_ATTACK) para cerrar el menu
 // y SPACE (KEY_SPRINT) para seleccionar el item actual.
 // Aplica debounce de 200ms usando E_PLAYER_MENU_TICKCOUNT.
-public OnPlayerKeyStateChange(playerid, newkeys, oldkeys)
+#if defined _INC_open_mp
+	#define NMNU_KEY_TAG KEY:
+#else
+	#define NMNU_KEY_TAG
+#endif
+
+public OnPlayerKeyStateChange(playerid, NMNU_KEY_TAG newkeys, NMNU_KEY_TAG oldkeys)
 {
-	if(MenuInfo::E_PLAYER_MENU_ID[playerid][0] != EOS)
+	if(g_MenuRows[playerid])
 	{
 		// ENTER -> Cerrar menu
-		if((newkeys & KEY_SECONDARY_ATTACK) && !(oldkeys & KEY_SECONDARY_ATTACK) && (GetTickCount() - MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid]) >= 200)
+		if(newkeys == KEY_SECONDARY_ATTACK && (GetTickCount() - MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid]) >= 200)
 		{
 			MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid] = GetTickCount();
 			PlayerPlaySound(playerid, MENU_SOUND_CLOSE, 0.0, 0.0, 0.0);
@@ -1427,7 +1755,7 @@ public OnPlayerKeyStateChange(playerid, newkeys, oldkeys)
 			CallLocalFunction(menuid, "iii", playerid, MENU_RESPONSE_CLOSE, listitem);
 		}
 		// SPACE -> Seleccionar item
-		else if((newkeys & KEY_SPRINT) && !(oldkeys & KEY_SPRINT) && (GetTickCount() - MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid]) >= 200)
+		else if(newkeys == KEY_SPRINT && (GetTickCount() - MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid]) >= 200)
 		{
 			MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid] = GetTickCount();
 			PlayerPlaySound(playerid, MENU_SOUND_SELECT, 0.0, 0.0, 0.0);
@@ -1454,7 +1782,7 @@ public OnPlayerKeyStateChange(playerid, newkeys, oldkeys)
 #endif
 #define OnPlayerKeyStateChange NMNU_OnPlayerKeyStateChange
 #if defined NMNU_OnPlayerKeyStateChange
-	forward NMNU_OnPlayerKeyStateChange(playerid, newkeys, oldkeys);
+	forward NMNU_OnPlayerKeyStateChange(playerid, NMNU_KEY_TAG newkeys, NMNU_KEY_TAG oldkeys);
 #endif
 
 
@@ -1462,76 +1790,28 @@ public OnPlayerKeyStateChange(playerid, newkeys, oldkeys)
 // Gestiona ciclo al llegar al ultimo/primer item y cambio automatico de pagina.
 public OnPlayerUpdate(playerid)
 {
-	if(MenuInfo::E_PLAYER_MENU_ID[playerid][0] != EOS)
+	if(g_MenuRows[playerid])
 	{
-		new keys, updown, leftright;
+		new NMNU_KEY_TAG keys, updown, leftright;
 		GetPlayerKeys(playerid, keys, updown, leftright);
 
 		#pragma unused leftright
 		#pragma unused keys
 
-		if(updown == KEY_DOWN && (GetTickCount() - MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid]) >= 200)
-		{
-			new listitem = GetPlayerMenuListitem(playerid);
-
-			MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid] = GetTickCount();
-			PlayerPlaySound(playerid, MENU_SOUND_UPDOWN, 0.0, 0.0, 0.0);
-
-			// Llego al final -> volver al principio
-			if((listitem + 1) == MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid])
-			{
-				MenuInfo::E_PLAYER_MENU_LISTITEM[playerid] = 0;
-				MenuInfo::E_PLAYER_MENU_PAGE[playerid]     = 0;
-			}
-			// Llego al final de la pagina -> pasar a siguiente pagina
-			else if((MenuInfo::E_PLAYER_MENU_LISTITEM[playerid] + 1) == MENU_MAX_LISTITEMS_PERPAGE)
-			{
-				MenuInfo::E_PLAYER_MENU_LISTITEM[playerid] = 0;
-				MenuInfo::E_PLAYER_MENU_PAGE[playerid]++;
-			}
-			else
-			{
-				MenuInfo::E_PLAYER_MENU_LISTITEM[playerid]++;
-			}
-
-			Internal_ResizeDynamicTDs(playerid);
-			Internal_UpdateListitems(playerid);
-
-			new menuid[32] = "menu_";
-			strcat(menuid, MenuInfo::E_PLAYER_MENU_ID[playerid]);
-			CallLocalFunction(menuid, "iii", playerid, MENU_RESPONSE_DOWN, GetPlayerMenuListitem(playerid));
-		}
-		else if(updown == KEY_UP && (GetTickCount() - MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid]) >= 200)
+		if((updown == KEY_DOWN || updown == KEY_UP) && (GetTickCount() - MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid]) >= 200)
 		{
 			MenuInfo::E_PLAYER_MENU_TICKCOUNT[playerid] = GetTickCount();
 			PlayerPlaySound(playerid, MENU_SOUND_UPDOWN, 0.0, 0.0, 0.0);
 
-			// Esta al principio del slot en la pagina
-			if((MenuInfo::E_PLAYER_MENU_LISTITEM[playerid] - 1) == -1)
-			{
-				// Estaba en la primera pagina -> ir al ultimo item de la ultima pagina
-				if(MenuInfo::E_PLAYER_MENU_PAGE[playerid] == 0)
-				{
-					MenuInfo::E_PLAYER_MENU_LISTITEM[playerid] = ((MENU_MAX_LISTITEMS_PERPAGE - ((MENU_COUNT_PAGES(MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid], MENU_MAX_LISTITEMS_PERPAGE) * MENU_MAX_LISTITEMS_PERPAGE) - MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid])) - 1);
-					MenuInfo::E_PLAYER_MENU_PAGE[playerid]     = (MENU_COUNT_PAGES(MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid], MENU_MAX_LISTITEMS_PERPAGE) - 1);
-				}
-				else
-				{
-					MenuInfo::E_PLAYER_MENU_LISTITEM[playerid] = (MENU_MAX_LISTITEMS_PERPAGE - 1);
-					MenuInfo::E_PLAYER_MENU_PAGE[playerid]--;
-				}
-			}
-			else
-			{
-				MenuInfo::E_PLAYER_MENU_LISTITEM[playerid]--;
-			}
-
-			Internal_ResizeDynamicTDs(playerid);
-			Internal_UpdateListitems(playerid);
+			new total = MenuInfo::E_PLAYER_MENU_TOTAL_LISTITEMS[playerid];
+			new next = GetPlayerMenuListitem(playerid) + (updown == KEY_DOWN ? 1 : -1);
+			if(next < 0) next = total - 1;
+			else if(next >= total) next = 0;
+			SetPlayerMenuListitem(playerid, next);
 
 			new menuid[32] = "menu_";
 			strcat(menuid, MenuInfo::E_PLAYER_MENU_ID[playerid]);
-			CallLocalFunction(menuid, "iii", playerid, MENU_RESPONSE_UP, GetPlayerMenuListitem(playerid));
+			CallLocalFunction(menuid, "iii", playerid, updown == KEY_DOWN ? MENU_RESPONSE_DOWN : MENU_RESPONSE_UP, next);
 		}
 	}
 
@@ -1556,7 +1836,7 @@ public OnPlayerUpdate(playerid)
 // Si no hay menu activo, pasa el evento al siguiente hook.
 public OnPlayerClickTextDraw(playerid, Text:clickedid)
 {
-    if(IsPlayerInMenu(playerid))
+    if(g_MenuRows[playerid] && g_MenuSelectable[playerid])
 	{
 		// if(playertextid == g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_CLOSE]] || playertextid == PlayerText:INVALID_TEXT_DRAW)
 		if(clickedid == Text:INVALID_TEXT_DRAW)
@@ -1596,7 +1876,7 @@ public OnPlayerClickTextDraw(playerid, Text:clickedid)
 // Si el TD no pertenece al menu, pasa el evento al siguiente hook.
 public OnPlayerClickPlayerTextDraw(playerid, PlayerText:playertextid)
 {
-    if(IsPlayerInMenu(playerid))
+    if(g_MenuRows[playerid] && g_MenuSelectable[playerid])
     {
 		// Clic en "Siguiente pagina"
 		if(playertextid == g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_NEXT_PAGE]])
@@ -1607,7 +1887,7 @@ public OnPlayerClickPlayerTextDraw(playerid, PlayerText:playertextid)
 				PlayerPlaySound(playerid, MENU_SOUND_UPDOWN, 0.0, 0.0, 0.0);
 				MenuInfo::E_PLAYER_MENU_PAGE[playerid]++;
 				MenuInfo::E_PLAYER_MENU_LISTITEM[playerid] = 0;
-				Internal_ResizeDynamicTDs(playerid);
+
 				Internal_UpdateListitems(playerid);
 			}
 			return 1;
@@ -1621,13 +1901,13 @@ public OnPlayerClickPlayerTextDraw(playerid, PlayerText:playertextid)
 				PlayerPlaySound(playerid, MENU_SOUND_UPDOWN, 0.0, 0.0, 0.0);
 				MenuInfo::E_PLAYER_MENU_PAGE[playerid]--;
 				MenuInfo::E_PLAYER_MENU_LISTITEM[playerid] = 0;
-				Internal_ResizeDynamicTDs(playerid);
+
 				Internal_UpdateListitems(playerid);
 			}
 			return 1;
 		}
 
-        for(new i; i < MENU_MAX_LISTITEMS_PERPAGE; i++)
+        for(new i; i < g_MenuRows[playerid]; i++)
         {
             if(playertextid == g_MenuTD[playerid][g_MenuTDID[playerid][E_MENU_TD_LISTITEMS][i]])
             {
@@ -1658,20 +1938,23 @@ public OnPlayerClickPlayerTextDraw(playerid, PlayerText:playertextid)
         }
     }
 
-	#if defined NMNU_OnPlayerClickPlayerTD
-		return NMNU_OnPlayerClickPlayerTD(playerid, playertextid);
+	#if defined NM_OnPlClickPlTD
+		return NM_OnPlClickPlTD(playerid, playertextid);
 	#else
 		return 0;
 	#endif
 }
-#if defined _ALS_OnPlayerClickPlayerTD
+#if defined _ALS_OnPlayerClickPlayerTD || defined _ALS_OnPlClickPlTD
 	#undef OnPlayerClickPlayerTextDraw
 #else
 	#define _ALS_OnPlayerClickPlayerTD
 #endif
-#define OnPlayerClickPlayerTextDraw NMNU_OnPlayerClickPlayerTD
-#if defined NMNU_OnPlayerClickPlayerTD
-	forward NMNU_OnPlayerClickPlayerTD(playerid, PlayerText:playertextid);
+#if !defined _ALS_OnPlClickPlTD
+	#define _ALS_OnPlClickPlTD
+#endif
+#define OnPlayerClickPlayerTextDraw NM_OnPlClickPlTD
+#if defined NM_OnPlClickPlTD
+	forward NM_OnPlClickPlTD(playerid, PlayerText:playertextid);
 #endif
 
 // # END :D

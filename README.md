@@ -1,5 +1,7 @@
 # not_menu
 
+[Guide (ES)](docs/Guia.md) · [Changes (ES)](docs/Cambios.md)
+
 > **Language:** English | [Español](README.es.md)
 
 An interactive **PlayerTextDraw** menu library for **SA-MP** and **open.mp** with keyboard + mouse navigation, automatic pagination, dynamic info box, and a 3D model preview panel.
@@ -76,3 +78,11 @@ MENU:shopMenu(playerid, response, listitem)
 ## License
 
 Released under the [MIT License](LICENSE).
+
+## PC and Android input
+
+Keyboard and cursor are enabled by default. For keyboard-only PC input, define `MENU_PC_SELECTABLE 0` and `MENU_IS_ANDROID(%0) IsPlayerAndroid(%0)` before including not_menu. Supply the detector in your gamemode, for example through mobile.inc. Players identified as Android keep touch controls in either mode. The default setting of `1` requires no detector.
+
+## Configuration and compatibility
+
+Static storage is the default. Set MENU_DYNAMIC_MEMORY to 1 before including not_menu to use YSI y_malloc. MENU_INITIAL_CAPACITY defaults to 8. MENU_MEMORY_KIB caps the combined menu allocations, including temporary growth, at 8192 KiB by default. This shares YSI memory with other libraries. Check Add and Finalize return values. Always finalize or hide an unfinished menu. Menu_GetReservedBytes() and Menu_GetPeakBytes() are available in dynamic mode. MENU_PREVIEW_CACHE defaults to 1. The initial preview is immediate. MENU_PREVIEW_DELAY defaults to 250 ms after the last change. Set it to 0 for immediate updates. MENU_DEFAULT_TYPE, MENU_DEFAULT_NEXT, MENU_DEFAULT_BACK and MENU_PREVIEW_TITLE configure captions.
